@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """JSON is inherently unsorted. But sometimes having a sorted output helps avoid
 meaningless diffs in version control systems."""
 
