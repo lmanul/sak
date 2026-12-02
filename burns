@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 
 questions = [
     "Feeling sad or down in the dumps",

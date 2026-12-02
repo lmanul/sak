@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 """
 Splits audio files on their longest silence, until the resulting
 number of files matches the input or until we can no longer split.

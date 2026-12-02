@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 "This is mostly just a place to hold some recipes for cmd line scanning"
 
 import random

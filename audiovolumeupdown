@@ -1,4 +1,4 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 """Raises the system's audio volume."""
 import os
 import subprocess

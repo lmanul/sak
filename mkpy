@@ -1,9 +1,9 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 
 import os
 import sys
 
-TEMPLATE = """#!/usr/bin/python
+TEMPLATE = """#!/usr/bin/env python3
 
 def main():
     pass
