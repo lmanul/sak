@@ -18,7 +18,13 @@ def is_bspwm():
 def is_hyprland():
     return check_desktop("hyprland")
 
+def aerospace(args):
+    """Runs an aerospace subcommand, returns its stripped stdout."""
+    return subprocess.check_output(["aerospace"] + shlex.split(args)).decode().strip()
+
 def get_focused_monitor():
+    if util.is_mac():
+        return aerospace("list-monitors --focused --format %{monitor-id}")
     if is_bspwm():
         return subprocess.check_output(shlex.split(
             "bspc query -M -d focused --names")).decode().strip()
@@ -33,6 +39,8 @@ def get_focused_monitor():
                 return current_monitor_id
 
 def get_monitor_ids():
+    if util.is_mac():
+        return aerospace("list-monitors --format %{monitor-id}").split("\n")
     if is_bspwm():
         # Faster than using xrandr
         return subprocess.check_output(shlex.split(
@@ -41,13 +49,17 @@ def get_monitor_ids():
     return [m.input_id for m in connected_monitors]
 
 def focus_monitor_with_id(monitor_id):
-    if is_bspwm():
+    if util.is_mac():
+        subprocess.run(["aerospace", "focus-monitor", str(monitor_id)])
+    elif is_bspwm():
         os.system("bspc monitor -f " + monitor_id)
     elif is_hyprland():
         cmd = "hyprctl dispatch focusmonitor " + monitor_id
         os.system(cmd)
 
 def get_focused_workspace_name():
+    if util.is_mac():
+        return aerospace("list-workspaces --focused")
     if is_bspwm():
         return subprocess.check_output(shlex.split(
             "bspc query -D -d focused --names")).decode().strip()
@@ -58,7 +70,9 @@ def get_focused_workspace_name():
     return "1"
 
 def toggle_fullscreen():
-    if is_bspwm():
+    if util.is_mac():
+        subprocess.run(["aerospace", "fullscreen"])
+    elif is_bspwm():
         cmd = "bspc query -N -n 'focused.fullscreen'"
         is_fullscreen = False
         try:
@@ -72,7 +86,9 @@ def toggle_fullscreen():
 
 def focus_workspace_with_name(name):
     start = util.current_time_milliseconds()
-    if is_bspwm():
+    if util.is_mac():
+        subprocess.run(["aerospace", "workspace", str(name)])
+    elif is_bspwm():
         os.system("bspc desktop -f " + str(name))
     elif is_hyprland():
         # Name is actually a 1-based index
@@ -141,6 +157,9 @@ def select_target_workspace(n_rows, n_cols, current, direction):
 
 def move_mouse_to_center_of_monitor(monitor_id):
     """Move the mouse to the center of the specified monitor."""
+    if util.is_mac():
+        # Not needed: AeroSpace's focus-follows-mouse / move-mouse handle it.
+        return
 
     offset_x = 0
     connected_monitors = [m for m in monitors.get_monitors() if m.connected]

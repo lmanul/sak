@@ -49,7 +49,7 @@ def switch(current, target):
         debug("Monitor " + monitor_id)
         if windowmanager.is_bspwm():
             target_ws_id = ALL_NUMERALS[i % len(ALL_NUMERALS)][target - 1]
-        elif windowmanager.is_hyprland():
+        elif windowmanager.is_hyprland() or util.is_mac():
             target_ws_id = str(target + N_COLS * N_ROWS * i)
         else:
             target_ws_id = str(target)
