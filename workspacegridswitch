@@ -54,9 +54,9 @@ def switch(current, target):
         else:
             target_ws_id = str(target)
         debug("\tFocusing workspace " + str(target_ws_id))
-        if not windowmanager.is_hyprland():
-            # On Hyprland, a workspace is attached to a monitor, no need to
-            # explicitly focus the monitor.
+        if not (windowmanager.is_hyprland() or util.is_mac()):
+            # On Hyprland and AeroSpace (with force-assignment), a workspace is
+            # attached to a monitor, no need to explicitly focus the monitor.
             windowmanager.focus_monitor_with_id(monitor_id)
         windowmanager.focus_workspace_with_name(target_ws_id)
         last_requested_ws = target_ws_id
