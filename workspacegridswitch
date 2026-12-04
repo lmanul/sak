@@ -39,6 +39,9 @@ def switch(current, target):
         current -= SQUARE
         principal += 1
     workspace_to_refocus_at_the_end = target + principal * SQUARE
+    if util.is_mac():
+        # Workspaces are named with the numeral set of their monitor.
+        workspace_to_refocus_at_the_end = ALL_NUMERALS[principal % len(ALL_NUMERALS)][target - 1]
     focused_monitor = windowmanager.get_focused_monitor()
     log_time(start, "Got focused monitor")
     debug("Initial focused monitor " + str(focused_monitor))
@@ -47,7 +50,7 @@ def switch(current, target):
     i = 0
     for monitor_id in monitor_ids:
         debug("Monitor " + monitor_id)
-        if windowmanager.is_bspwm():
+        if windowmanager.is_bspwm() or util.is_mac():
             target_ws_id = ALL_NUMERALS[i % len(ALL_NUMERALS)][target - 1]
         elif windowmanager.is_hyprland() or util.is_mac():
             target_ws_id = str(target + N_COLS * N_ROWS * i)
@@ -115,6 +118,12 @@ if __name__ == "__main__":
     start = util.current_time_milliseconds()
     CURRENT = windowmanager.get_focused_workspace_name()
     log_time(start, "Got focused ws name")
+    if util.is_mac():
+        # Encode the monitor's numeral set as a "principal" offset, as on Hyprland.
+        for set_index, numerals in enumerate(ALL_NUMERALS):
+            if CURRENT in numerals[:SQUARE]:
+                CURRENT = numerals.index(CURRENT) + 1 + set_index * SQUARE
+                break
     if CURRENT in ROMAN_NUMERALS:
         CURRENT = ROMAN_NUMERALS.index(CURRENT) + 1
     if CURRENT in CHINESE_NUMERALS:
