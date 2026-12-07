@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 
+import util
 import windowmanager
 
 HOME = os.path.expanduser("~")
@@ -11,12 +12,18 @@ NOTIF_ID = 8234
 
 def main(up_or_down):
     sign = "+" if up_or_down == "u" else "-"
-    os.system("pactl -- set-sink-volume @DEFAULT_SINK@ " + sign + "5%")
-    current = int(subprocess.check_output(["/home/manucornet/repos/sak/audiovolumeget"]).decode())
+    if util.is_mac():
+        os.system("osascript -e 'set volume output volume ((output volume of (get volume settings)) " + sign + " 5)'")
+    else:
+        os.system("pactl -- set-sink-volume @DEFAULT_SINK@ " + sign + "5%")
+    current = int(subprocess.check_output([HOME + "/repos/sak/audiovolumeget"]).decode())
     icon_infix = "high" if up_or_down == "u" else "low"
     icon_path = os.path.join(os.path.expanduser("~"), "bus", "reference", "icons", "audio-volume-" + icon_infix + ".svg")
     windowmanager.notify("", icon_path, replace_id=NOTIF_ID, progress=current)
-    os.system("/usr/bin/play -q " + HOME + "/bus/reference/sounds/water_droplet.mp3")
+    if util.is_mac():
+        os.system("/usr/bin/afplay " + HOME + "/bus/reference/sounds/water_droplet.mp3")
+    else:
+        os.system("/usr/bin/play -q " + HOME + "/bus/reference/sounds/water_droplet.mp3")
 
 
 if __name__ == "__main__":

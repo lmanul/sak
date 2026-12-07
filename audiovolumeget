@@ -4,16 +4,23 @@ import re
 import shlex
 import subprocess
 
+import util
+
 PATTERN = re.compile(r".*\s+/\s+(\d+)%\s+/\s+.*")
 
 def main():
-    raw = subprocess.check_output(shlex.split("pactl get-sink-volume @DEFAULT_SINK@")).decode()
-    for l in raw.split("\n"):
-        matches = PATTERN.match(l)
-        if matches:
-            print(matches[1])
-            # Only print one
-            return
+    if util.is_mac():
+        raw = subprocess.check_output(shlex.split("osascript -e 'output volume of (get volume settings)'")).decode().strip()
+        print(raw)
+        return
+    else:
+        raw = subprocess.check_output(shlex.split("pactl get-sink-volume @DEFAULT_SINK@")).decode()
+        for l in raw.split("\n"):
+            matches = PATTERN.match(l)
+            if matches:
+                print(matches[1])
+                # Only print one
+                return
 
 if __name__ == "__main__":
     main()

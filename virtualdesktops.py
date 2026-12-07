@@ -12,4 +12,4 @@ def name_from_index(index, n_rows, n_cols):
     zero_based_index = index - 1
     selected_set = (zero_based_index // (n_rows * n_cols)) % len(SETS)
     index_in_set = zero_based_index % (n_rows * n_cols)
-    return ALL[selected_set][index_in_set]
+    return ALL[selected_set].split(" ")[index_in_set]
