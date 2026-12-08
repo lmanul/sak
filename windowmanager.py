@@ -114,9 +114,67 @@ def ensure_workspace(index, n_rows, n_cols):
         # cmd = "hyprctl dispatch workspaceopt persistent"
         # os.system(cmd)
 
+# Lua run inside Hammerspoon to show a popup. Canvases are kept in a global
+# table (the "hs" IPC shares one Lua state) so that a notification with the
+# same id replaces the previous one.
+_HS_NOTIFY_LUA = """
+_sak_notifications = _sak_notifications or {}
+local text, icon, id, progress, seconds = __TEXT__, __ICON__, __ID__, __PROGRESS__, __SECONDS__
+id = id or tostring(hs.timer.absoluteTime())
+
+local old = _sak_notifications[id]
+if old then old.timer:stop(); old.canvas:delete(0) end
+
+local img = icon and hs.image.imageFromPath(icon)
+local w, h, pad, icon_size = 300, 120, 12, 100
+local f = hs.screen.mainScreen():frame()
+local c = hs.canvas.new({x = f.x + (f.w - w) / 2, y = f.y + (f.h - h) / 2, w = w, h = h})
+c:level(hs.canvas.windowLevels.overlay)
+c:behavior({"canJoinAllSpaces", "stationary"})
+c[1] = {type = "rectangle", action = "fill", fillColor = {white = 0.1, alpha = 0.92},
+        roundedRectRadii = {xRadius = 12, yRadius = 12}}
+local text_x = pad
+if img then
+  c[#c + 1] = {type = "image", image = img, imageScaling = "scaleProportionally",
+               frame = {x = pad, y = (h - icon_size) / 2, w = icon_size, h = icon_size}}
+  text_x = pad * 2 + icon_size
+end
+c[#c + 1] = {type = "text", text = text, textSize = 16, textColor = {white = 1},
+             frame = {x = text_x, y = (h - 22) / 2, w = w - text_x - pad, h = 24}}
+if progress then
+  local p = math.max(0, math.min(100, progress)) / 100
+  local bar_w = w - 2 * pad
+  c[#c + 1] = {type = "rectangle", action = "fill", fillColor = {white = 0.35},
+               frame = {x = pad, y = h - 10, w = bar_w, h = 4}}
+  c[#c + 1] = {type = "rectangle", action = "fill", fillColor = {white = 1},
+               frame = {x = pad, y = h - 10, w = bar_w * p, h = 4}}
+end
+c:show()
+
+local entry = {canvas = c}
+entry.timer = hs.timer.doAfter(seconds, function()
+  c:delete(0.15)
+  _sak_notifications[id] = nil
+end)
+_sak_notifications[id] = entry
+"""
+
 def notify(text, icon_path=None, replace_id=None, progress=None):
     time_ms = 500
-    if is_bspwm() or is_hyprland():
+    if util.is_mac():
+        # Uses Hammerspoon (needs its "hs" CLI / IPC enabled): a transient
+        # canvas popup, similar to the short-lived dunst notifications on Linux.
+        def lua_value(v):
+            # JSON strings are valid Lua strings (up to control characters).
+            return "nil" if v is None else json.dumps(str(v), ensure_ascii=False)
+        script = (_HS_NOTIFY_LUA
+            .replace("__TEXT__", lua_value(text))
+            .replace("__ICON__", lua_value(icon_path))
+            .replace("__ID__", lua_value(replace_id))
+            .replace("__PROGRESS__", "nil" if progress is None else str(float(progress)))
+            .replace("__SECONDS__", str(time_ms / 1000)))
+        subprocess.run(["hs", "-c", script])
+    elif is_bspwm() or is_hyprland():
         # Should work for both as long as "dunst" is running.
         icon_option = "" if icon_path is None else "--icon " + icon_path
         replace_option = "" if replace_id is None else "--replace-id=\"" + str(replace_id) + "\""
