@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Add an SRT/ASS/SSA subtitle track to an MKV file, in place, using mkvmerge."""
+
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+
+
+def language_table():
+    """Map lowercase language codes/names to an mkvmerge language code."""
+    out = subprocess.run(
+        ["mkvmerge", "--list-languages"], capture_output=True, text=True
+    ).stdout
+    table = {}
+    for line in out.splitlines()[2:]:
+        name, _, iso2, iso1 = [f.strip() for f in line.split("|")]
+        # Only languages with an ISO 639-2 code: the 3-letter 639-3 codes
+        # collide too easily with ordinary words in file names.
+        if not iso2:
+            continue
+        for key in (name, iso2, iso1):
+            if key:
+                table.setdefault(key.lower(), iso2)
+    return table
+
+
+def infer_language(subs):
+    """Guess a language from e.g. movie.en.srt, movie.fre.srt, movie.French.ass."""
+    stem = os.path.splitext(os.path.basename(subs))[0]
+    table = language_table()
+    # Skip the first token: it is the base name, not a language tag.
+    for token in reversed(stem.split(".")[1:]):
+        token = token.lower().split("-")[0].split("_")[0]
+        if token in table:
+            return table[token]
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("mkv", help="MKV file to modify")
+    parser.add_argument("subs", help="Subtitle file to add (.srt, .ass or .ssa)")
+    args = parser.parse_args()
+
+    if os.path.splitext(args.subs)[1].lower() not in (".srt", ".ass", ".ssa"):
+        sys.exit("Subtitle file must be .srt, .ass or .ssa")
+
+    for path in (args.mkv, args.subs):
+        if not os.path.isfile(path):
+            sys.exit(f"Not a file: {path}")
+
+    language = infer_language(args.subs)
+    if language:
+        print(f"Inferred subtitle language: {language}")
+    else:
+        print("Could not infer subtitle language from file name; leaving it undefined")
+
+    fd, tmp = tempfile.mkstemp(
+        suffix=".mkv", prefix=".subtmp-", dir=os.path.dirname(os.path.abspath(args.mkv))
+    )
+    os.close(fd)
+    try:
+        # mkvmerge returns 1 for warnings, 2 for errors.
+        cmd = ["mkvmerge", "-o", tmp, args.mkv]
+        if language:
+            cmd += ["--language", f"0:{language}"]
+        cmd.append(args.subs)
+        result = subprocess.run(cmd)
+        if result.returncode >= 2:
+            sys.exit("mkvmerge failed")
+        os.replace(tmp, args.mkv)
+    finally:
+        if os.path.exists(tmp):
+            os.remove(tmp)
+
+
+if __name__ == "__main__":
+    main()
