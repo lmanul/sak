@@ -1,7 +1,9 @@
 import os
 import util
 
-BIN = "/opt/homebrew/bin/gimp" if util.is_mac() else "/usr/bin/gimp-3.3"
+DEV = True
+
+BIN = "/opt/homebrew/bin/gimp" if util.is_mac() else ("/usr/bin/gimp-3.3" if DEV else "/usr/bin/gimp-3.2")
 
 def run_script(script_code, function_to_run):
     cmd = (
