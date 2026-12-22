@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 
+import email.utils
 import hashlib
+import http.client
 import json
 import multiprocessing
 import os
 import re
 import shutil
 import subprocess
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 import mutagen
 import mutagen.id3
 import mutagen.mp3
@@ -28,6 +33,12 @@ FOLDERS = []
 for f in FOLDERS_RAW:
     FOLDERS.append(f[:-1] if f.endswith("/") else f)
 DATE_PATTERN = r"^\d\d\d\d\-\d\d\-\d\d"
+# Lines: <feed url> <category> <name> [OPT_...]. Episodes of a feed are
+# downloaded to PODCASTS_DIR/<name>.
+SERVERLIST = os.path.join(HOME, "bus", "config", "podget", "serverlist")
+FEED_TIMEOUT_SECONDS = 30
+# Shorter filenames aren't distinctive enough to be looked for in feed URLs.
+FEED_MIN_MATCH_LENGTH = 6
 AUDIO_EXTENSIONS = (".mp3", ".m4a")
 
 def is_audio_file(f):
@@ -38,6 +49,8 @@ LENGTHS = {}
 SEEN_DURATIONS = []
 SEEN_FP = []
 FNULL = open(os.devnull, "w")
+# One pool of worker processes serves the whole run.
+N_WORKERS = max(1, multiprocessing.cpu_count() - 1)
 OVERRIDE_DATES_CURRENTLY_IN_FILENAME = True
 
 # Audio de-duping parameters. Fingerprints are chromaprint frames (~8 per second).
@@ -165,7 +178,12 @@ def harvest_date_from_tag(t):
 
 def harvest_date_from_filename(e):
     # Some feeds (e.g. Radio France m4a downloads) carry no date tag at all,
-    # but embed one as DD.MM.YYYY in the original filename.
+    # but embed one as DD.MM.YYYY in the original filename. Once renamed, the
+    # date is the YYYY-MM-DD prefix this script gave it: keep it, rather than
+    # falling back to today's date on every run.
+    m = re.match(DATE_PATTERN, os.path.basename(e))
+    if m:
+        return m.group()
     m = re.search(r"(\d\d)\.(\d\d)\.(20\d\d)", os.path.basename(e))
     if m:
         (day, month, year) = m.groups()
@@ -207,6 +225,120 @@ def get_date(e):
         # noop = "hop"
     return harvest_date_from_filename(e)
 
+def normalize_for_matching(s):
+    # Podget and sanitizefilenames both rewrite filenames (query strings
+    # dropped, characters replaced...): only compare what survives them, with
+    # accents handled the way util.sanitize_for_filename does.
+    out = []
+    for c in s:
+        if c in "éèêë":
+            c = "e"
+        elif c in "àáâ":
+            c = "a"
+        if c.isascii() and c.isalnum():
+            out.append(c.lower())
+    return "".join(out)
+
+def get_feed_url(folder):
+    target = normalize_for_matching(os.path.basename(folder))
+    try:
+        with open(SERVERLIST, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for l in lines:
+        fields = l.split()
+        if len(fields) < 3 or fields[0].startswith("#"):
+            continue
+        name = " ".join(f for f in fields[2:] if not f.startswith("OPT_"))
+        if normalize_for_matching(name) == target:
+            return fields[0]
+    return None
+
+def parse_feed_date(item):
+    # RSS <pubDate> (RFC 822), or Atom <published>/<updated> (ISO 8601). The
+    # date is the one in the feed's own time zone.
+    fields = {}
+    for child in item:
+        fields.setdefault(child.tag.split("}")[-1], (child.text or "").strip())
+    if fields.get("pubDate"):
+        try:
+            return email.utils.parsedate_to_datetime(fields["pubDate"]).strftime("%Y-%m-%d")
+        except (TypeError, ValueError, IndexError):
+            return None
+    for tag in ("published", "updated"):
+        if re.match(DATE_PATTERN, fields.get(tag, "")):
+            return fields[tag][:10]
+    return None
+
+def read_feed(url):
+    # Returns [(enclosure URL, date)...]
+    try:
+        request = urllib.request.Request(url, headers={"User-Agent": "podcastcleanup"})
+        with urllib.request.urlopen(request, timeout=FEED_TIMEOUT_SECONDS) as r:
+            root = ET.fromstring(r.read())
+    except (OSError, ValueError, http.client.HTTPException, ET.ParseError) as ex:
+        print("Couldn't read feed " + url + ": " + str(ex))
+        return []
+    result = []
+    for item in root.iter():
+        if item.tag.split("}")[-1] not in ("item", "entry"):
+            continue
+        date = parse_feed_date(item)
+        if not date:
+            continue
+        for child in item:
+            tag = child.tag.split("}")[-1]
+            if tag == "enclosure" and child.get("url"):
+                result.append((child.get("url"), date))
+            elif tag == "link" and child.get("rel") == "enclosure" and child.get("href"):
+                result.append((child.get("href"), date))
+    return result
+
+def find_feed_date(e, feed):
+    # The date of the feed item whose enclosure URL contains the filename,
+    # if there's exactly one such date.
+    stem = normalize_for_matching(os.path.splitext(os.path.basename(e))[0])
+    if len(stem) < FEED_MIN_MATCH_LENGTH:
+        return None
+    dates = set()
+    for (url, date) in feed:
+        unquoted = urllib.parse.unquote(urllib.parse.unquote(url))
+        if stem in normalize_for_matching(unquoted) or stem in normalize_for_matching(url):
+            dates.add(date)
+    return dates.pop() if len(dates) == 1 else None
+
+def needs_feed_date(e):
+    if not OVERRIDE_DATES_CURRENTLY_IN_FILENAME:
+        return False
+    # Already dated by a previous run (and quicker than reading the tags)
+    if re.match(DATE_PATTERN, os.path.basename(e)):
+        return False
+    # Named after the episode number, not the date
+    return get_date(e) is None and get_episode_number(e) is None
+
+def get_feed_dates(folder, episodes):
+    # For episodes that have no date in their tags nor in their name, the
+    # publication date from the feed they were downloaded from: {episode: date}
+    undated = [e for e in episodes if needs_feed_date(e)]
+    if not undated:
+        return {}
+    url = get_feed_url(folder)
+    if not url:
+        print("No feed in " + SERVERLIST + " for " + folder)
+        return {}
+    if DEBUG:
+        print("  Looking up %d undated episode(s) in the feed..." % len(undated))
+    feed = read_feed(url)
+    dates = {}
+    for e in undated:
+        date = find_feed_date(e, feed)
+        if date:
+            dates[e] = date
+        else:
+            print("  No date in the feed for " + os.path.basename(e))
+    return dates
+
 def get_duration(e):
     length = LENGTHS[load_metadata(e)]
     if length is None:
@@ -215,13 +347,17 @@ def get_duration(e):
     total_seconds = int(length)
     return "%02dm%02d" % (total_seconds // 60, total_seconds % 60)
 
-def process_one_episode(e):
+def process_one_episode(task):
+    # Takes an absolute path (the workers' current directory is not the
+    # episode's folder), and the episode's date in the feed if known.
+    (e, feed_date) = task
+    (folder, name) = os.path.split(e)
     if DEBUG:
-        print("Processing " + e + "....")
+        print("Processing " + name + "....")
     override_date = OVERRIDE_DATES_CURRENTLY_IN_FILENAME
     date_prefix = util.get_date_prefix()
     if override_date:
-        date = get_date(e)
+        date = get_date(e) or feed_date
         if date:
             date_prefix = date
     title = get_title(e)
@@ -233,11 +369,11 @@ def process_one_episode(e):
     fp = podcast_hash(e)
     if duration not in SEEN_DURATIONS:
         SEEN_DURATIONS.append(duration)
-    if fp in SEEN_FP:
-        cmd = "rm " + e
-        os.system(cmd)
-    else:
-        SEEN_FP.append(fp)
+    # The pool serves all folders: only compare with episodes of this one.
+    if (folder, fp) in SEEN_FP:
+        os.remove(e)
+        return "unused_result"
+    SEEN_FP.append((folder, fp))
     if episode_number:
         parts = [episode_number]
     else:
@@ -247,9 +383,8 @@ def process_one_episode(e):
     ext = os.path.splitext(e)[1].lower()
     final_name = "_".join(parts) + ext
     final_name = util.sanitize_for_filename(final_name)
-    if e != final_name:
-        cmd = "mv '" + e + "' '" + final_name + "'"
-        os.system(cmd)
+    if name != final_name:
+        os.rename(e, os.path.join(folder, final_name))
     return "unused_result"
 
 def keep_only_latest_episode_in_folder_matching_name(name):
@@ -277,9 +412,12 @@ def static_file_rename_and_cleanup():
     os.chdir(os.path.join("bus", "config", "podget"))
     util.run_bin_cmd("sortinplace", args="done")
     os.system("mv done done_notunique && cat done_notunique | uniq -u > done && rm done_notunique")
-    os.system("sed -i '/>>>/d' done")
-    os.system("sed -i '/>>>/d' done")
-    os.system("sed -i '/===/d' done")
+    # Drop conflict marker lines (not with 'sed -i', which differs between GNU
+    # and BSD/macOS)
+    with open("done", "rb") as f:
+        lines = [l for l in f if not any(m in l for m in (b"<<<", b">>>", b"==="))]
+    with open("done", "wb") as f:
+        f.writelines(lines)
 
 def get_audio_fingerprint(the_file):
     try:
@@ -388,11 +526,14 @@ def fingerprint_coverage(a, b):
     long_positions = np.unique(matched + np.array(offsets)[best[matched]])
     return (len(matched) / len(short), len(long_positions) / len(long))
 
-# Per worker process, for the duration of one folder's pool.
+# Per worker process, for the folder currently being deduped.
 FP_INDEXES = {}
 
 def get_fingerprint_index(the_file):
     if the_file not in FP_INDEXES:
+        folder = os.path.dirname(the_file)
+        if any(os.path.dirname(f) != folder for f in FP_INDEXES):
+            FP_INDEXES.clear()
         FP_INDEXES[the_file] = fingerprint_index(get_cached_audio_fingerprint(the_file))
     return FP_INDEXES[the_file]
 
@@ -435,39 +576,38 @@ def save_pairs_cache(folder, identities, coverages):
         json.dump(cache, out, indent=0)
     os.replace(path + ".tmp", path)
 
-def find_duplicate_episodes(folder):
+def find_duplicate_episodes(folder, pool):
     files = sorted([
         os.path.join(folder, f) for f in os.listdir(folder)
         if not f.startswith(".") and os.path.isfile(os.path.join(folder, f))])
     prune_fingerprint_cache(folder, files)
     if len(files) < 2:
         return []
-    with multiprocessing.Pool(max(1, multiprocessing.cpu_count() // 2)) as pool:
-        fingerprints = pool.map(get_cached_audio_fingerprint, files)
-        episodes = [(f, fp) for (f, fp) in zip(files, fingerprints) if fp is not None]
-        names = [os.path.basename(f) for (f, _) in episodes]
-        identities = {n: episode_identity(f) for (n, (f, _)) in zip(names, episodes)}
-        # All pairs of episodes that haven't changed since the last run were
-        # compared then, and only the similar ones were remembered.
-        (known, cached_pairs) = load_pairs_cache(folder)
-        unchanged = {n for n in names if known.get(n) == identities[n]}
-        coverages = {}
-        for (a, b, shorter_cov, longer_cov) in cached_pairs:
-            if a in unchanged and b in unchanged:
-                coverages[(a, b)] = (shorter_cov, longer_cov)
-        tasks = []
-        for i in range(len(episodes)):
-            others = [
-                episodes[j][0] for j in range(i + 1, len(episodes))
-                if not (names[i] in unchanged and names[j] in unchanged)
-                and could_be_duplicates(episodes[i][1], episodes[j][1])]
-            if others:
-                tasks.append((episodes[i][0], others))
-        if DEBUG and tasks:
-            print("  Comparing %d pairs..." % sum(len(t[1]) for t in tasks))
-        for results in pool.imap_unordered(compare_with_episodes, tasks):
-            for (a, b, coverage) in results:
-                coverages[(os.path.basename(a), os.path.basename(b))] = coverage
+    fingerprints = pool.map(get_cached_audio_fingerprint, files)
+    episodes = [(f, fp) for (f, fp) in zip(files, fingerprints) if fp is not None]
+    names = [os.path.basename(f) for (f, _) in episodes]
+    identities = {n: episode_identity(f) for (n, (f, _)) in zip(names, episodes)}
+    # All pairs of episodes that haven't changed since the last run were
+    # compared then, and only the similar ones were remembered.
+    (known, cached_pairs) = load_pairs_cache(folder)
+    unchanged = {n for n in names if known.get(n) == identities[n]}
+    coverages = {}
+    for (a, b, shorter_cov, longer_cov) in cached_pairs:
+        if a in unchanged and b in unchanged:
+            coverages[(a, b)] = (shorter_cov, longer_cov)
+    tasks = []
+    for i in range(len(episodes)):
+        others = [
+            episodes[j][0] for j in range(i + 1, len(episodes))
+            if not (names[i] in unchanged and names[j] in unchanged)
+            and could_be_duplicates(episodes[i][1], episodes[j][1])]
+        if others:
+            tasks.append((episodes[i][0], others))
+    if DEBUG and tasks:
+        print("  Comparing %d pairs..." % sum(len(t[1]) for t in tasks))
+    for results in pool.imap_unordered(compare_with_episodes, tasks):
+        for (a, b, coverage) in results:
+            coverages[(os.path.basename(a), os.path.basename(b))] = coverage
     if tasks or set(known.items()) != set(identities.items()):
         save_pairs_cache(folder, identities, coverages)
     # Union-find over pairs of duplicates
@@ -489,8 +629,8 @@ def find_duplicate_episodes(folder):
     # Longest first: that's the one we keep
     return [sorted(g, key=lambda e: -len(e[1])) for g in groups.values() if len(g) > 1]
 
-def dedupe_episodes(folder):
-    for group in find_duplicate_episodes(folder):
+def dedupe_episodes(folder, pool):
+    for group in find_duplicate_episodes(folder, pool):
         print("Duplicate episodes in " + folder + ":")
         for (i, (f, fp)) in enumerate(group):
             seconds = int(len(fp) * 0.1238)  # chromaprint frame duration
@@ -527,19 +667,17 @@ if __name__ == "__main__":
     else:
         static_file_rename_and_cleanup()
 
-    for f in FOLDERS:
-        if not os.path.exists(f):
-            continue
-        print(f + "...")
-        os.chdir(f)
-        episodes = sorted([f for f in os.listdir() if is_audio_file(f)])
-        n_threads = multiprocessing.cpu_count() - 1
-        pool = multiprocessing.Pool(n_threads)
-        results = pool.map(process_one_episode, episodes)
-        pool.close()
-        pool.join()
-        os.chdir("..")
-        dedupe_episodes(f)
+    with multiprocessing.Pool(N_WORKERS) as pool:
+        for f in FOLDERS:
+            if not os.path.exists(f):
+                continue
+            print(f + "...")
+            os.chdir(f)
+            episodes = sorted([os.path.join(f, e) for e in os.listdir() if is_audio_file(e)])
+            feed_dates = get_feed_dates(f, episodes)
+            pool.map(process_one_episode, [(e, feed_dates.get(e)) for e in episodes])
+            os.chdir("..")
+            dedupe_episodes(f, pool)
 
     if not SINGLE_FOLDER:
         # Call 'keep_only_latest_episode_in_folder_matching_name' here if needed
@@ -548,5 +686,5 @@ if __name__ == "__main__":
     remove_empty_folders()
 
     print("Removing backups...")
-    os.system("find -name '*.bup' -delete")
+    os.system("find . -name '*.bup' -delete")
     print("All done.")
