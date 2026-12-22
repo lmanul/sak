@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import multiprocessing
 import os
 import re
+import shutil
 import subprocess
+import mutagen
+import mutagen.id3
+import mutagen.mp3
+import mutagen.mp4
 import numpy as np
 import util
 
@@ -28,6 +34,7 @@ def is_audio_file(f):
     return f.lower().endswith(AUDIO_EXTENSIONS)
 
 TAGS_DB = {}
+LENGTHS = {}
 SEEN_DURATIONS = []
 SEEN_FP = []
 FNULL = open(os.devnull, "w")
@@ -45,92 +52,97 @@ FP_WINDOW_FRAMES = 16
 # Ads inserted in the middle shift alignment, so try several offsets.
 FP_CANDIDATE_OFFSETS = 10
 FP_HASH_SHIFT = 12
+# Fingerprints are cached in this subfolder of each podcast folder, one
+# '<episode filename>.npy' per episode.
+FP_CACHE_DIR = "fingerprints"
+FP_CACHE_EXT = ".npy"
+# Also in that subfolder: which episodes have already been compared with each
+# other, and the results for the pairs that were at least a bit similar.
+FP_PAIRS_FILE = "pairs.json"
+# Pairs this similar are printed in debug mode, and remembered in FP_PAIRS_FILE.
+# Must stay below DUPE_MIN_SHORTER_COVERAGE.
+DUPE_REPORT_COVERAGE = 0.2
+# Changing any of these makes previous comparisons obsolete.
+FP_PAIRS_SIGNATURE = repr((
+    DUPE_MIN_SHORTER_COVERAGE, DUPE_MIN_LONGER_COVERAGE, DUPE_REPORT_COVERAGE,
+    FP_MAX_BIT_ERROR, FP_WINDOW_FRAMES, FP_CANDIDATE_OFFSETS, FP_HASH_SHIFT))
 
 def podcast_hash(the_file):
-    return subprocess.check_output(["md5sum", the_file]).decode().split(" ")[0]
+    h = hashlib.md5()
+    with open(the_file, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-def process_id3v2_tags(fp, data):
-    if fp in TAGS_DB:
-        tags = TAGS_DB[fp]
-    else:
-        tags = {}
-    for l in data.split("\n"):
-        if ":" not in l:
-            continue
-        if " " not in l:
-            continue
-        tag = l.split(" ", 1)[0]
-        if len(tag) != 4:
-            continue
-        (_, value) = l.split(":", 1)
-        tags[tag] = value.strip()
-    TAGS_DB[fp] = tags
+# Keys produced by eyeD3 (used before mutagen) that the date/title/episode
+# lookups below still ask for, and the ID3 frames they came from.
+ID3_ALIASES = {
+    "TIT2": "title",
+    "TRCK": "track",
+    "TDRC": "recording date",
+    "TDRL": "release date",
+}
+# MP4 atoms, under the generic keys ffprobe used to expose them as.
+MP4_ALIASES = {
+    "\xa9nam": "title",
+    "\xa9day": "date",
+}
 
-def process_eyed3_tags(fp, data):
-    if fp in TAGS_DB:
-        tags = TAGS_DB[fp]
-    else:
-        tags = {}
-    for l in data.split("\n"):
-        if ":" not in l:
+def read_id3_tags(audio):
+    tags = {}
+    for frame in (audio.tags or {}).values():
+        if not isinstance(frame, mutagen.id3.TextFrame) or not frame.text:
             continue
-        if l.startswith("ID3"):
-            continue
-        # Workaround for when 'track' and 'genre' are on the same line
-        if "track" in l and "genre" in l:
-            l = l[:l.index("genre")]
-        (tag, value) = l.split(":", 1)
-        tags[tag] = value.strip()
-    TAGS_DB[fp] = tags
+        value = str(frame.text[0]).strip()
+        tags.setdefault(frame.FrameID, value)
+        if frame.FrameID in ID3_ALIASES:
+            tags.setdefault(ID3_ALIASES[frame.FrameID], value)
+    # ID3v2.3 has no TDRC: like eyeD3, fall back to the year
+    if "TYER" in tags:
+        tags.setdefault("recording date", tags["TYER"])
+    return tags
 
-def get_tag_from_cache(fp, tag):
-    if fp in TAGS_DB:
-        if tag in TAGS_DB[fp]:
-            return TAGS_DB[fp][tag]
-    return None
+def read_mp4_tags(audio):
+    tags = {}
+    for (atom, values) in (audio.tags or {}).items():
+        if atom in MP4_ALIASES and values:
+            tags[MP4_ALIASES[atom]] = str(values[0]).strip()
+    track = (audio.tags or {}).get("trkn")
+    if track and track[0][0]:
+        tags["track"] = str(track[0][0])
+    return tags
 
-def process_ffprobe_tags(fp, e):
-    # id3v2/eyeD3 don't understand m4a's atom-based metadata; ffprobe does,
-    # and exposes it under generic lowercase keys (title, artist, date...)
-    # which happen to line up with the eyeD3 fallback keys used elsewhere.
-    if fp not in TAGS_DB:
-        TAGS_DB[fp] = {}
+def load_metadata(e):
+    # Reads all tags and the duration at once, from the file's headers only.
+    key = os.path.abspath(e)
+    if key in TAGS_DB:
+        return key
+    (tags, length) = ({}, None)
     try:
-        raw = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format_tags",
-             "-of", "json", e], stderr=FNULL).decode()
-        tags = json.loads(raw).get("format", {}).get("tags", {})
-    except (subprocess.CalledProcessError, json.JSONDecodeError):
-        return
-    for (tag, value) in tags.items():
-        TAGS_DB[fp][tag.lower()] = value.strip() if isinstance(value, str) else value
+        if e.lower().endswith(".m4a"):
+            audio = mutagen.mp4.MP4(e)
+            tags = read_mp4_tags(audio)
+        else:
+            # Keep ID3v2.3 frames (TYER, TDAT, TRDA) as they are, rather than
+            # merged into v2.4's TDRC.
+            audio = mutagen.mp3.MP3(e, translate=False)
+            tags = read_id3_tags(audio)
+        length = audio.info.length
+    except mutagen.MutagenError as ex:
+        print("Couldn't read metadata of " + e + ": " + str(ex))
+    TAGS_DB[key] = tags
+    LENGTHS[key] = length
+    return key
 
 def get_tag(e, tag):
-    fp = podcast_hash(e)
-    # Assume we've retrieved all the tags at once
-    if fp in TAGS_DB:
-        return get_tag_from_cache(fp, tag)
-    if e.lower().endswith(".m4a"):
-        process_ffprobe_tags(fp, e)
-        return get_tag_from_cache(fp, tag)
-    try:
-	      data = subprocess.check_output(["id3v2", "-l", e]).decode().strip()
-    except UnicodeDecodeError:
-        print("Decoding error on " + str(e))
-        return ""
-    if "no id3v2 tags" not in data.lower() and data != "":
-        process_id3v2_tags(fp, data)
-    data = subprocess.check_output(
-        ["eyeD3", "--log-level=critical", e],
-        stderr=FNULL).decode().strip()
-    process_eyed3_tags(fp, data)
-    return get_tag_from_cache(fp, tag)
+    return TAGS_DB[load_metadata(e)].get(tag)
 
 def get_episode_number(e):
     for t in ["TRCK", "track"]:
-        candidate = get_tag(e, t)
-        if candidate and int(candidate) > 1:
-            return str(int(candidate)).zfill(4)
+        # Track numbers are often "N/total"
+        m = re.match(r"\d+", get_tag(e, t) or "")
+        if m and int(m.group()) > 1:
+            return str(int(m.group())).zfill(4)
     return None
 
 def get_title(e):
@@ -182,7 +194,7 @@ def get_date(e):
                 # We just have a year
                 return candidate + "-01-01"
             if re.match(DATE_PATTERN, candidate) is not None:
-                # Already in YYYY-MM-DD form, e.g. ffprobe's "date" tag.
+                # Already in YYYY-MM-DD form, e.g. TDRC or m4a's "date".
                 return candidate[:10]
             dateparts = candidate.split("-")
             if len(dateparts) != 3:
@@ -196,15 +208,11 @@ def get_date(e):
     return harvest_date_from_filename(e)
 
 def get_duration(e):
-    # ffprobe reads both mp3 and m4a, unlike mp3info which is mp3-only.
-    try:
-        raw = subprocess.check_output(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
-             "-of", "csv=p=0", e], stderr=FNULL).decode().strip()
-        total_seconds = int(float(raw))
-    except (subprocess.CalledProcessError, ValueError):
+    length = LENGTHS[load_metadata(e)]
+    if length is None:
         print("Couldn't get duration for " + e)
         return "unknown"
+    total_seconds = int(length)
     return "%02dm%02d" % (total_seconds // 60, total_seconds % 60)
 
 def process_one_episode(e):
@@ -286,22 +294,66 @@ def get_audio_fingerprint(the_file):
         return None
     return fp
 
-def candidate_offsets(short, long):
+def fingerprint_cache_path(the_file):
+    (folder, name) = os.path.split(the_file)
+    return os.path.join(folder, FP_CACHE_DIR, name + FP_CACHE_EXT)
+
+def get_cached_audio_fingerprint(the_file):
+    # The cached fingerprint is valid as long as it's newer than the episode.
+    cache = fingerprint_cache_path(the_file)
+    try:
+        if os.path.getmtime(cache) >= os.path.getmtime(the_file):
+            fp = np.load(cache)
+            if len(fp) >= FP_WINDOW_FRAMES:
+                return fp
+    except (OSError, ValueError):
+        pass
+    fp = get_audio_fingerprint(the_file)
+    if fp is None:
+        return None
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    # Write then rename, so an interrupted run never leaves a truncated file.
+    tmp = cache + ".tmp"
+    with open(tmp, "wb") as out:
+        np.save(out, fp)
+    os.replace(tmp, cache)
+    return fp
+
+def prune_fingerprint_cache(folder, files):
+    # Drop the fingerprints of episodes that are gone (deleted or renamed).
+    cache_dir = os.path.join(folder, FP_CACHE_DIR)
+    if not os.path.isdir(cache_dir):
+        return
+    wanted = set(os.path.basename(fingerprint_cache_path(f)) for f in files)
+    for c in os.listdir(cache_dir):
+        if c not in wanted and c != FP_PAIRS_FILE:
+            os.remove(os.path.join(cache_dir, c))
+
+def fingerprint_index(fp):
+    # Built once per episode rather than once per pair: where each value of the
+    # frames' top bits occurs, for candidate_offsets() to look up.
+    order = np.argsort(fp >> FP_HASH_SHIFT, kind="stable")
+    (keys, starts, counts) = np.unique(
+        (fp >> FP_HASH_SHIFT)[order], return_index=True, return_counts=True)
+    return (fp, order.astype(np.int32), keys, starts.astype(np.int32),
+            counts.astype(np.int32))
+
+def candidate_offsets(short_index, long_index):
     # Offsets (position in long - position in short) at which many frames share
     # the same top bits.
-    long_keys = long >> FP_HASH_SHIFT
-    order = np.argsort(long_keys, kind="stable")
-    sorted_keys = long_keys[order]
+    short = short_index[0]
+    (_, order, keys, starts, key_counts) = long_index
     short_keys = short >> FP_HASH_SHIFT
-    lo = np.searchsorted(sorted_keys, short_keys, side="left")
-    counts = np.searchsorted(sorted_keys, short_keys, side="right") - lo
+    pos = np.minimum(np.searchsorted(keys, short_keys), len(keys) - 1)
+    lo = starts[pos].astype(np.int64)
+    counts = np.where(keys[pos] == short_keys, key_counts[pos], 0)
     # Very common values (silence, mostly) match everywhere, ignore them.
     idx = np.nonzero((counts > 0) & (counts <= 8))[0]
     if len(idx) == 0:
         return []
     c = counts[idx]
     within = np.arange(c.sum()) - np.repeat(np.cumsum(c) - c, c)
-    long_pos = order[np.repeat(lo[idx], c) + within]
+    long_pos = order[np.repeat(lo[idx], c) + within].astype(np.int64)
     offsets = long_pos - np.repeat(idx, c)
     histogram = np.bincount(offsets + len(short))
     result = []
@@ -314,9 +366,11 @@ def candidate_offsets(short, long):
     return result
 
 def fingerprint_coverage(a, b):
-    # Returns (fraction of shorter matched in longer, fraction of longer matched)
-    (short, long) = (a, b) if len(a) <= len(b) else (b, a)
+    # Takes two fingerprint_index() results. Returns (fraction of shorter
+    # matched in longer, fraction of longer matched)
+    (short, long) = (a, b) if len(a[0]) <= len(b[0]) else (b, a)
     offsets = candidate_offsets(short, long)
+    (short, long) = (short[0], long[0])
     if not offsets:
         return (0.0, 0.0)
     window = np.ones(FP_WINDOW_FRAMES) / FP_WINDOW_FRAMES
@@ -334,35 +388,101 @@ def fingerprint_coverage(a, b):
     long_positions = np.unique(matched + np.array(offsets)[best[matched]])
     return (len(matched) / len(short), len(long_positions) / len(long))
 
+# Per worker process, for the duration of one folder's pool.
+FP_INDEXES = {}
+
+def get_fingerprint_index(the_file):
+    if the_file not in FP_INDEXES:
+        FP_INDEXES[the_file] = fingerprint_index(get_cached_audio_fingerprint(the_file))
+    return FP_INDEXES[the_file]
+
+def compare_with_episodes(task):
+    (the_file, others) = task
+    a = get_fingerprint_index(the_file)
+    return [(the_file, o, fingerprint_coverage(a, get_fingerprint_index(o)))
+            for o in others]
+
+def could_be_duplicates(fp1, fp2):
+    # Cheap filter: can't satisfy both coverage thresholds
+    return min(len(fp1), len(fp2)) * DUPE_MIN_SHORTER_COVERAGE >= \
+        max(len(fp1), len(fp2)) * DUPE_MIN_LONGER_COVERAGE
+
+def episode_identity(the_file):
+    st = os.stat(the_file)
+    return (st.st_size, int(st.st_mtime))
+
+def load_pairs_cache(folder):
+    # Returns ({episode name: identity}, [[name, name, shorter, longer]...])
+    try:
+        with open(os.path.join(folder, FP_CACHE_DIR, FP_PAIRS_FILE)) as f:
+            cache = json.load(f)
+        if cache["signature"] == FP_PAIRS_SIGNATURE:
+            return ({e[0]: tuple(e[1:]) for e in cache["episodes"]}, cache["pairs"])
+    except (OSError, ValueError, KeyError, TypeError, IndexError):
+        pass
+    return ({}, [])
+
+def save_pairs_cache(folder, identities, coverages):
+    path = os.path.join(folder, FP_CACHE_DIR, FP_PAIRS_FILE)
+    cache = {
+        "signature": FP_PAIRS_SIGNATURE,
+        "episodes": [[n] + list(i) for (n, i) in sorted(identities.items())],
+        "pairs": [[a, b, s, l] for ((a, b), (s, l)) in sorted(coverages.items())
+                  if s > DUPE_REPORT_COVERAGE],
+    }
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as out:
+        json.dump(cache, out, indent=0)
+    os.replace(path + ".tmp", path)
+
 def find_duplicate_episodes(folder):
     files = sorted([
         os.path.join(folder, f) for f in os.listdir(folder)
         if not f.startswith(".") and os.path.isfile(os.path.join(folder, f))])
+    prune_fingerprint_cache(folder, files)
     if len(files) < 2:
         return []
     with multiprocessing.Pool(max(1, multiprocessing.cpu_count() // 2)) as pool:
-        fingerprints = pool.map(get_audio_fingerprint, files)
-    episodes = [(f, fp) for (f, fp) in zip(files, fingerprints) if fp is not None]
+        fingerprints = pool.map(get_cached_audio_fingerprint, files)
+        episodes = [(f, fp) for (f, fp) in zip(files, fingerprints) if fp is not None]
+        names = [os.path.basename(f) for (f, _) in episodes]
+        identities = {n: episode_identity(f) for (n, (f, _)) in zip(names, episodes)}
+        # All pairs of episodes that haven't changed since the last run were
+        # compared then, and only the similar ones were remembered.
+        (known, cached_pairs) = load_pairs_cache(folder)
+        unchanged = {n for n in names if known.get(n) == identities[n]}
+        coverages = {}
+        for (a, b, shorter_cov, longer_cov) in cached_pairs:
+            if a in unchanged and b in unchanged:
+                coverages[(a, b)] = (shorter_cov, longer_cov)
+        tasks = []
+        for i in range(len(episodes)):
+            others = [
+                episodes[j][0] for j in range(i + 1, len(episodes))
+                if not (names[i] in unchanged and names[j] in unchanged)
+                and could_be_duplicates(episodes[i][1], episodes[j][1])]
+            if others:
+                tasks.append((episodes[i][0], others))
+        if DEBUG and tasks:
+            print("  Comparing %d pairs..." % sum(len(t[1]) for t in tasks))
+        for results in pool.imap_unordered(compare_with_episodes, tasks):
+            for (a, b, coverage) in results:
+                coverages[(os.path.basename(a), os.path.basename(b))] = coverage
+    if tasks or set(known.items()) != set(identities.items()):
+        save_pairs_cache(folder, identities, coverages)
     # Union-find over pairs of duplicates
+    position = {n: i for (i, n) in enumerate(names)}
     parent = list(range(len(episodes)))
     def root(i):
         while parent[i] != i:
             i = parent[i]
         return i
-    for i in range(len(episodes)):
-        for j in range(i + 1, len(episodes)):
-            (fp1, fp2) = (episodes[i][1], episodes[j][1])
-            # Cheap filter: can't satisfy both coverage thresholds
-            if min(len(fp1), len(fp2)) * DUPE_MIN_SHORTER_COVERAGE < \
-                    max(len(fp1), len(fp2)) * DUPE_MIN_LONGER_COVERAGE:
-                continue
-            (shorter_cov, longer_cov) = fingerprint_coverage(fp1, fp2)
-            if DEBUG and shorter_cov > 0.2:
-                print("  %.2f / %.2f  %s  %s" % (
-                    shorter_cov, longer_cov,
-                    os.path.basename(episodes[i][0]), os.path.basename(episodes[j][0])))
-            if shorter_cov >= DUPE_MIN_SHORTER_COVERAGE and longer_cov >= DUPE_MIN_LONGER_COVERAGE:
-                parent[root(j)] = root(i)
+    for ((a, b), (shorter_cov, longer_cov)) in sorted(
+            coverages.items(), key=lambda p: (position[p[0][0]], position[p[0][1]])):
+        if DEBUG and shorter_cov > DUPE_REPORT_COVERAGE:
+            print("  %.2f / %.2f  %s  %s" % (shorter_cov, longer_cov, a, b))
+        if shorter_cov >= DUPE_MIN_SHORTER_COVERAGE and longer_cov >= DUPE_MIN_LONGER_COVERAGE:
+            parent[root(position[b])] = root(position[a])
     groups = {}
     for i in range(len(episodes)):
         groups.setdefault(root(i), []).append(episodes[i])
@@ -379,6 +499,8 @@ def dedupe_episodes(folder):
                 os.path.basename(f)))
             if i > 0 and ACTUALLY_DELETE_DUPES:
                 os.remove(f)
+                if os.path.exists(fingerprint_cache_path(f)):
+                    os.remove(fingerprint_cache_path(f))
 
 def remove_empty_folders():
     for f in FOLDERS:
@@ -388,6 +510,7 @@ def remove_empty_folders():
         episodes = sorted([f for f in os.listdir() if is_audio_file(f)])
         os.chdir("..")
         if len(episodes) == 0:
+            shutil.rmtree(os.path.join(f, FP_CACHE_DIR), ignore_errors=True)
             os.system("rmdir '" + f + "'")
 
 if __name__ == "__main__":

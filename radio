@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 
-import audio
 import os
 import random
 import sys
+import util
+
+if not util.is_mac():
+    # audio imports dbus, which isn't available on Mac.
+    import audio
 
 def radio_france_url(name, fidelity):
     return f"https://stream.radiofrance.fr/{name}/{name}_{fidelity}.m3u8?id={name}"
@@ -51,6 +55,6 @@ if __name__ == "__main__":
         print("I need an argument!")
         sys.exit(1)
 
-    # if audio.media_player_is_muted():
+    # if not util.is_mac() and audio.media_player_is_muted():
     #     audio.send_command_to_music_player("ToggleMute")
     os.system("mpv 2> /dev/null '" + stream + "'")
