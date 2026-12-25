@@ -6,24 +6,35 @@ import gnome
 import util
 import sys
 
+# GIMP needs gexiv2 0.14 with its introspection data (GExiv2-0.10.gir), which
+# Ubuntu's libgexiv2-0.14-dev doesn't ship.
+GEXIV2_TAG = "gexiv2-0.14.7"
+
+def run(cmd):
+    "Runs a shell command, and stops everything if it fails."
+    status = os.waitstatus_to_exitcode(os.system(cmd))
+    if status != 0:
+        sys.exit("\ngnbuild: command failed (" + str(status) + ") in "
+                 + os.getcwd() + ":\n  " + cmd)
+
 def build_gtk():
     # Also needed: libgstreamer-plugins-bad1.0-dev
-    os.system("meson setup " + gnome.BUILD_DIR + " .")
+    run("meson setup " + gnome.BUILD_DIR + " .")
     os.chdir(gnome.BUILD_DIR)
-    os.system("ninja")
+    run("ninja")
 
 def build_with_meson(proj, setup_flags):
     print("\n\nBuilding " + proj + "...")
-    os.system(
+    run(
         "meson setup " + gnome.BUILD_DIR + " --prefix=" + gnome.JHBUILD_INSTALL_DIR + " "
         "" + " ".join(setup_flags) + ""
         )
-    os.system("ninja -C " + gnome.BUILD_DIR)
-    os.system("ninja -C " + gnome.BUILD_DIR + " install")
+    run("ninja -C " + gnome.BUILD_DIR)
+    run("ninja -C " + gnome.BUILD_DIR + " install")
 
 def build_with_make(proj, setup_flags):
-    os.system("./autogen.sh")
-    os.system("make")
+    run("./autogen.sh")
+    run("make")
 
 def build_babl_gegl(proj):
     util.ensure_installed([
@@ -38,20 +49,34 @@ def build_babl_gegl(proj):
     ]
     build_with_meson(proj, setup_flags)
 
+def build_gexiv2():
+    d = os.path.join(os.path.expanduser("~"), "repos", "gexiv2")
+    if not os.path.exists(d):
+        run("git clone --branch " + GEXIV2_TAG
+            + " https://gitlab.gnome.org/GNOME/gexiv2.git '" + d + "'")
+    os.chdir(d)
+    build_with_meson("gexiv2", [
+        "--buildtype=release",
+        "-Dintrospection=true",
+        "-Dvapi=true",
+        "-Dpython3=false",
+        "-Dtools=false",
+    ])
+
 def clone_or_update(url):
     os.chdir(os.path.expanduser("~") + "/repos/")
     repo_name = url.split("/")[-1].split(".git")[0]
     current_d = os.getcwd()
     if os.path.exists(repo_name):
         os.chdir(repo_name)
-        os.system("git pull")
+        run("git pull")
     else:
-        os.system("git clone '" + url + "'")
+        run("git clone '" + url + "'")
     os.chdir(current_d)
 
 def main():
     if not os.path.exists(gnome.JHBUILD_INSTALL_DIR):
-        os.system("mkdir -p " + gnome.JHBUILD_INSTALL_DIR)
+        run("mkdir -p " + gnome.JHBUILD_INSTALL_DIR)
     d = os.getcwd()
     parts = d.split("/")
     proj = parts[-1]
@@ -91,7 +116,14 @@ def main():
             "libsynctex-dev",
         ])
     elif proj == "gimp":
-        os.system("git submodule update --init")
+        run("git submodule update --init")
+        util.ensure_installed([
+            "libexiv2-dev",
+            "libgirepository1.0-dev",
+            "valac",
+        ])
+        build_gexiv2()
+        os.chdir(d)
         os.chdir("../babl")
         build_babl_gegl("babl")
         os.chdir(d)
@@ -104,6 +136,7 @@ def main():
             "libghc-gi-atk-dev",
             "libgegl-dev",
             "libgexiv2-dev",
+            "libgexiv2-0.14-dev",
             "libgtk-3-dev",
             "libmypaint-dev",
             "libpoppler-glib-dev",

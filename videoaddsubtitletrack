@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
-"""Add an SRT/ASS/SSA subtitle track to an MKV file, in place, using mkvmerge."""
+"""Add an SRT/ASS/SSA subtitle track to a video, using mkvmerge.
+
+MKV files are modified in place. For any other format, a new MKV file is created
+next to the original, which is left untouched.
+"""
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -40,16 +45,22 @@ def infer_language(subs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mkv", help="MKV file to modify")
+    parser.add_argument("video", help="Video file to add the subtitles to")
     parser.add_argument("subs", help="Subtitle file to add (.srt, .ass or .ssa)")
     args = parser.parse_args()
 
     if os.path.splitext(args.subs)[1].lower() not in (".srt", ".ass", ".ssa"):
         sys.exit("Subtitle file must be .srt, .ass or .ssa")
 
-    for path in (args.mkv, args.subs):
+    for path in (args.video, args.subs):
         if not os.path.isfile(path):
             sys.exit(f"Not a file: {path}")
+
+    stem, ext = os.path.splitext(args.video)
+    in_place = ext.lower() == ".mkv"
+    output = args.video if in_place else stem + ".mkv"
+    if not in_place and os.path.lexists(output):
+        sys.exit(f"Output file already exists: {output}")
 
     language = infer_language(args.subs)
     if language:
@@ -58,19 +69,23 @@ def main():
         print("Could not infer subtitle language from file name; leaving it undefined")
 
     fd, tmp = tempfile.mkstemp(
-        suffix=".mkv", prefix=".subtmp-", dir=os.path.dirname(os.path.abspath(args.mkv))
+        suffix=".mkv", prefix=".subtmp-", dir=os.path.dirname(os.path.abspath(output))
     )
     os.close(fd)
     try:
         # mkvmerge returns 1 for warnings, 2 for errors.
-        cmd = ["mkvmerge", "-o", tmp, args.mkv]
+        cmd = ["mkvmerge", "-o", tmp, args.video]
         if language:
             cmd += ["--language", f"0:{language}"]
         cmd.append(args.subs)
         result = subprocess.run(cmd)
         if result.returncode >= 2:
             sys.exit("mkvmerge failed")
-        os.replace(tmp, args.mkv)
+        # mkstemp creates private files; keep the original's permissions.
+        shutil.copymode(args.video, tmp)
+        os.replace(tmp, output)
+        if not in_place:
+            print(f"Created {output}")
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
