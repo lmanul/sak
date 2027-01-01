@@ -22,7 +22,7 @@ import util
 DEBUG = True
 
 # When False, sets of near-identical episodes are only printed out.
-ACTUALLY_DELETE_DUPES = False
+ACTUALLY_DELETE_DUPES = True
 
 HOME = os.path.expanduser("~")
 
@@ -176,6 +176,15 @@ def harvest_date_from_tag(t):
             return harvest_date_from_tag(t.split(" ")[0])
     return None
 
+def get_year_only_date(e):
+    # Last resort, for tags with only a year. It can be plain wrong: some feeds
+    # (e.g. Pivot) tag all episodes with the year the show started.
+    for t in ["recording date", "release date", "TDAT", "date"]:
+        candidate = (get_tag(e, t) or "").strip()
+        if re.fullmatch(r"\d{4}", candidate):
+            return candidate + "-01-01"
+    return None
+
 def harvest_date_from_filename(e):
     # Some feeds (e.g. Radio France m4a downloads) carry no date tag at all,
     # but embed one as DD.MM.YYYY in the original filename. Once renamed, the
@@ -183,7 +192,8 @@ def harvest_date_from_filename(e):
     # falling back to today's date on every run.
     m = re.match(DATE_PATTERN, os.path.basename(e))
     if m:
-        return m.group()
+        # A previous run may only have had the year to go by: keep looking.
+        return None if m.group() == get_year_only_date(e) else m.group()
     m = re.search(r"(\d\d)\.(\d\d)\.(20\d\d)", os.path.basename(e))
     if m:
         (day, month, year) = m.groups()
@@ -209,14 +219,14 @@ def get_date(e):
         if candidate:
             candidate = candidate.strip()
             if len(candidate) == 4:
-                # We just have a year
-                return candidate + "-01-01"
+                # We just have a year, see get_year_only_date()
+                continue
             if re.match(DATE_PATTERN, candidate) is not None:
                 # Already in YYYY-MM-DD form, e.g. TDRC or m4a's "date".
                 return candidate[:10]
             dateparts = candidate.split("-")
             if len(dateparts) != 3:
-                return None
+                continue
             # Reverse the date format.
             date = "-".join([dateparts[2], dateparts[1], dateparts[0]])
             if re.match(DATE_PATTERN, date) is not None:
@@ -272,7 +282,7 @@ def parse_feed_date(item):
     return None
 
 def read_feed(url):
-    # Returns [(enclosure URL, date)...]
+    # Returns [(enclosure URL, titles, date)...]
     try:
         request = urllib.request.Request(url, headers={"User-Agent": "podcastcleanup"})
         with urllib.request.urlopen(request, timeout=FEED_TIMEOUT_SECONDS) as r:
@@ -287,38 +297,48 @@ def read_feed(url):
         date = parse_feed_date(item)
         if not date:
             continue
+        # <title> and <itunes:title> can differ
+        titles = {normalize_for_matching(child.text or "") for child in item
+                  if child.tag.split("}")[-1] == "title"}
         for child in item:
             tag = child.tag.split("}")[-1]
             if tag == "enclosure" and child.get("url"):
-                result.append((child.get("url"), date))
+                result.append((child.get("url"), titles, date))
             elif tag == "link" and child.get("rel") == "enclosure" and child.get("href"):
-                result.append((child.get("href"), date))
+                result.append((child.get("href"), titles, date))
     return result
 
 def find_feed_date(e, feed):
-    # The date of the feed item whose enclosure URL contains the filename,
-    # if there's exactly one such date.
+    # The date of the feed item whose enclosure URL contains the filename or,
+    # failing that (e.g. the file was already renamed), which has the same
+    # title, if there's exactly one such date.
     stem = normalize_for_matching(os.path.splitext(os.path.basename(e))[0])
-    if len(stem) < FEED_MIN_MATCH_LENGTH:
+    if len(stem) >= FEED_MIN_MATCH_LENGTH:
+        dates = set()
+        for (url, _, date) in feed:
+            unquoted = urllib.parse.unquote(urllib.parse.unquote(url))
+            if stem in normalize_for_matching(unquoted) or stem in normalize_for_matching(url):
+                dates.add(date)
+        if len(dates) == 1:
+            return dates.pop()
+    title = normalize_for_matching(get_title(e))
+    if title == "unknown" or len(title) < FEED_MIN_MATCH_LENGTH:
         return None
-    dates = set()
-    for (url, date) in feed:
-        unquoted = urllib.parse.unquote(urllib.parse.unquote(url))
-        if stem in normalize_for_matching(unquoted) or stem in normalize_for_matching(url):
-            dates.add(date)
+    dates = {date for (_, titles, date) in feed if title in titles}
     return dates.pop() if len(dates) == 1 else None
 
 def needs_feed_date(e):
     if not OVERRIDE_DATES_CURRENTLY_IN_FILENAME:
         return False
     # Already dated by a previous run (and quicker than reading the tags)
-    if re.match(DATE_PATTERN, os.path.basename(e)):
+    m = re.match(DATE_PATTERN, os.path.basename(e))
+    if m and not m.group().endswith("-01-01"):
         return False
     # Named after the episode number, not the date
     return get_date(e) is None and get_episode_number(e) is None
 
 def get_feed_dates(folder, episodes):
-    # For episodes that have no date in their tags nor in their name, the
+    # For episodes that have no full date in their tags nor in their name, the
     # publication date from the feed they were downloaded from: {episode: date}
     undated = [e for e in episodes if needs_feed_date(e)]
     if not undated:
@@ -357,7 +377,7 @@ def process_one_episode(task):
     override_date = OVERRIDE_DATES_CURRENTLY_IN_FILENAME
     date_prefix = util.get_date_prefix()
     if override_date:
-        date = get_date(e) or feed_date
+        date = get_date(e) or feed_date or get_year_only_date(e)
         if date:
             date_prefix = date
     title = get_title(e)
