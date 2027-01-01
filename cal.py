@@ -58,6 +58,7 @@ def parse_repeated_timing(timing):
     return (base_event_start, base_event_end, repeat_str)
 
 def is_today_plus_n_days(n, d, tz):
+    d = d.astimezone(pytz.timezone(timezones.TIMEZONES[tz]))
     now = datetime.datetime.now(pytz.timezone(timezones.TIMEZONES[tz]))
     target = now + datetime.timedelta(days=n)
     return d.year == target.year and d.month == target.month and d.day == target.day
